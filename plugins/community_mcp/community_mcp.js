@@ -3,8 +3,12 @@
 
 	const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 	const tools = new Map();
-	let action, dialog, service;
-	let port = 3000;
+	const actionId = 'community_mcp_settings';
+	const tokenKey = 'community_mcp.token';
+	const portKey = 'community_mcp.port';
+	const instance = Symbol.for('community_mcp.instance');
+	let action, dialog, service, port, timer;
+	let disabled = false;
 	const sockets = new Set();
 
 	// 工具描述和运行时校验共用同一份 schema。只接受显式声明的字段。
@@ -270,7 +274,7 @@
 	// 无状态 Streamable HTTP。每个 POST 一条 JSON-RPC 消息，无需常驻事件流。
 	const resource = {uri: 'blockbench://project/active', name: 'Active project', mimeType: 'application/json'};
 	const failure = (id, code, message) => ({jsonrpc: '2.0', id, error: {code, message}});
-	async function dispatch(request, state) {
+	async function dispatch(request) {
 		if (!request || request.jsonrpc !== '2.0' || typeof request.method !== 'string') {
 			return failure(null, -32600, 'Invalid Request');
 		}
@@ -292,10 +296,10 @@
 				if (params.uri !== resource.uri) return failure(id, -32002, 'Resource not found');
 				return ok({contents: [{uri: resource.uri, mimeType: resource.mimeType, text: JSON.stringify(projectInfo())}]});
 			case 'tools/list':
-				return ok({tools: [...tools.values()].filter(t => state.write || !t.write).map(t => t.spec)});
+				return ok({tools: [...tools.values()].map(t => t.spec)});
 			case 'tools/call': {
 				const tool = tools.get(params.name);
-				if (!tool || (tool.write && !state.write)) return failure(id, -32602, 'Tool unavailable');
+				if (!tool) return failure(id, -32602, 'Tool unavailable');
 				try {
 					const args = params.arguments === undefined ? {} : params.arguments;
 					validate(tool.spec.inputSchema, args);
@@ -379,7 +383,7 @@
 			} catch {
 				return reply('400 Bad Request', failure(null, -32700, 'Parse error'));
 			}
-			dispatch(message, state).then(response => {
+			dispatch(message).then(response => {
 				if (response) reply('200 OK', response);
 				else reply('202 Accepted');
 			}).catch(() => reply('500 Internal Server Error', failure(null, -32603, 'Internal error')));
@@ -394,13 +398,13 @@
 		for (const socket of sockets) socket.destroy();
 		sockets.clear();
 	}
-	function start(options) {
-		if (service) return;
+	function start() {
+		if (disabled || service) return;
 		try {
-			const net = require('net', {message: '仅在本机监听，供持有访问令牌的 MCP 客户端连接。'});
+			const token = pairingToken();
+			const net = require('net', {message: '仅在本机监听。配对的 Agent 可以查看视口、创建项目和编辑模型。选「总是允许」后可随软件自动启动。'});
 			check(net, '未获得网络权限，MCP 服务未启动');
-			port = options.port;
-			const state = {write: options.write, token: require('crypto').randomBytes(24).toString('hex')};
+			const state = {token};
 			const server = net.createServer(socket => accept(socket, state));
 			state.server = server;
 			service = state;
@@ -411,72 +415,109 @@
 				Blockbench.showQuickMessage(err.code === 'EADDRINUSE' ? '端口已被占用，请更换 MCP 端口' : 'MCP 服务启动失败', 4000);
 			});
 			server.listen(port, '127.0.0.1', () => {
-				if (service !== state) return server.close();
-				Blockbench.showQuickMessage('MCP 服务已启动');
-				if (!Dialog.open) settings();
+				if (service !== state) server.close();
 			});
 		} catch (err) {
 			stop();
 			Blockbench.showQuickMessage(err.message || '无法启动 MCP 服务', 4000);
 		}
 	}
+	// 本机配对一次，重启和插件重载沿用。重置时先断开所有旧连接。
+	function pairingToken() {
+		let value = localStorage.getItem(tokenKey);
+		if (!/^[a-f0-9]{48}$/.test(value)) {
+			value = require('crypto').randomBytes(24).toString('hex');
+			localStorage.setItem(tokenKey, value);
+		}
+		return value;
+	}
+
 	function settings() {
-		const active = service;
-		const url = 'http://127.0.0.1:' + port + '/bb-mcp';
+		const running = !!service;
 		dialog = new Dialog({
-			id: 'community_mcp_settings', title: 'Blockbench MCP', width: 560,
-			form: active ? {
-				status: {type: 'info', text: active.write ? '运行中 · 允许读取和编辑当前项目' : '运行中 · 只读'},
-				url: {label: '服务地址', type: 'text', value: url, readonly: true},
-				token: {label: 'Bearer 令牌', type: 'text', value: active.token, readonly: true},
-				note: {type: 'info', text: '仅将令牌填入可信客户端。停止服务后令牌失效。'}
-			} : {
-				status: {type: 'info', text: '服务已停止。启动后，持有令牌的本机客户端可以读取当前项目和三维视口截图。'},
-				port: {label: '本机端口', type: 'number', min: 1024, max: 65535, step: 1, value: port},
-				write: {label: '允许创建项目和编辑模型、纹理、动画', type: 'checkbox', value: false}
+			id: actionId, title: 'Blockbench MCP', width: 560,
+			form: {
+				status: {type: 'info', text: running ? '运行中 · 已配对的 Agent 可查看视口并编辑当前项目。' : '服务已停止。'},
+				...(running ? {
+					url: {label: '服务地址', type: 'text', value: 'http://127.0.0.1:' + port + '/bb-mcp', readonly: true},
+					token: {label: 'Bearer 令牌', type: 'text', value: service.token, readonly: true},
+					note: {type: 'info', text: '只需在可信客户端配置一次。重置令牌会断开所有客户端，需重新配对。'}
+				} : {
+					port: {label: '本机端口', type: 'number', min: 1024, max: 65535, step: 1, value: port}
+				})
 			},
-			buttons: active ? ['停止服务', '关闭窗口'] : ['启动服务', '取消'],
-			confirmIndex: active ? 1 : 0,
-			cancelIndex: 1,
+			buttons: running ? ['重置令牌', '暂停服务', '关闭'] : ['启动服务', '关闭'],
+			confirmIndex: running ? 2 : 0,
+			cancelIndex: running ? 2 : 1,
 			onButton(button) {
-				const form = this.getFormResult();
-				if (button !== 0) return;
-				if (active) {
-					stop();
-					Blockbench.showQuickMessage('MCP 服务已停止');
-				} else {
-					if (!Number.isInteger(form.port) || form.port < 1024 || form.port > 65535) {
+				if (running) {
+					if (button === 1) {
+						stop();
+						Blockbench.showQuickMessage('本次已暂停，下次加载插件时自动启动');
+					} else if (button === 0) {
+						stop();
+						localStorage.removeItem(tokenKey);
+						start();
+						Blockbench.showQuickMessage('已重置，请重新配对客户端');
+					}
+				} else if (button === 0) {
+					const requested = this.getFormResult().port;
+					if (!Number.isInteger(requested) || requested < 1024 || requested > 65535) {
 						Blockbench.showQuickMessage('请输入 1024 至 65535 之间的整数端口');
 						return false;
 					}
-					start(form);
+					port = requested;
+					localStorage.setItem(portKey, String(port));
+					start();
 				}
 			}
 		});
 		dialog.show();
 	}
 
+	function dispose() {
+		if (disabled) return;
+		disabled = true;
+		clearTimeout(timer);
+		stop();
+		if (dialog && Dialog.open === dialog) dialog.hide();
+		action?.delete();
+		if (window[instance] === dispose) delete window[instance];
+	}
+
 	BBPlugin.register('community_mcp', {
 		title: 'Blockbench MCP 社区版',
 		author: 'DanielFQZ',
-		description: '通过本机 MCP 服务让 AI 客户端查看模型和预览图，按需开启批量建模、纹理、UV 和骨骼动画编辑。',
+		description: '通过本机 MCP 服务让 AI 客户端查看模型和预览图，自动连接并编辑模型、纹理、UV 和骨骼动画。',
 		icon: 'hub',
 		version: '1.0.0',
 		variant: 'desktop',
-		min_version: '5.4.36',
+		min_version: '5.4.32',
 		tags: ['MCP', 'Modeling', 'Animation'],
 		new_repository_format: true,
 		has_changelog: true,
 		repository: 'https://github.com/TT432/blockbench-plugins',
 		bug_tracker: 'https://github.com/TT432/blockbench-plugins/issues',
 		onload() {
-			action = new Action('community_mcp_settings', {name: 'Blockbench MCP', icon: 'hub', click: settings});
+			// 从文件加载与启动恢复可能重叠，先清理本插件的旧实例及遗留菜单。
+			window[instance]?.();
+			window[instance] = dispose;
+			disabled = false;
+			const menu = MenuBar.menus.tools;
+			for (const entry of [...menu.structure]) {
+				if (entry?.id === actionId) menu.removeAction(entry);
+			}
+			const saved = Number(localStorage.getItem(portKey));
+			port = Number.isInteger(saved) && saved >= 1024 && saved <= 65535 ? saved : 3000;
+			action = new Action(actionId, {name: 'Blockbench MCP', icon: 'hub', click: settings});
 			MenuBar.addAction(action, 'tools');
+			timer = setTimeout(start, 0);
 		},
-		onunload() {
-			stop();
-			if (dialog && Dialog.open === dialog) dialog.hide();
-			action?.delete();
+		onunload: dispose,
+		onuninstall() {
+			dispose();
+			localStorage.removeItem(tokenKey);
+			localStorage.removeItem(portKey);
 		}
 	});
 })();
